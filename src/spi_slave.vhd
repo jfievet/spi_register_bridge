@@ -20,6 +20,7 @@ use ieee.numeric_std.all;
 -- Falling edge 16 occurs > 7 SCLK periods after rising edge 9, so DATA[31]
 -- is ready for rising edge 17. These are RTL cycle bounds, not timing closure;
 -- the implementation must constrain SPI clocks and their CDC paths properly.
+-- AXI mode adds address/response latency to the framing stage above.
 -- Under a violated clock budget an unavailable response produces a zero word.
 entity spi_slave is
     port (
@@ -34,17 +35,23 @@ entity spi_slave is
         req_data_o    : out std_logic_vector(31 downto 0);
         rsp_valid_i   : in std_logic;
         rsp_data_i    : in std_logic_vector(31 downto 0);
-        read_active_o : out std_logic
+        read_active_o : out std_logic;
+        req_ready_i   : in std_logic := '1'
     );
 end entity;
 
 architecture rtl of spi_slave is
+    -- Frame tags prevent reads queued behind a stalled AXI write from
+    -- replying in another frame. Gray tags cross only through synchronizers.
+    signal frame_number : unsigned(15 downto 0) := (others => '0');
+    signal frame_gray, frame_sync2 : std_logic_vector(15 downto 0);
+    signal stale_read : std_logic;
     signal bit_count : natural range 0 to 48 := 0;
     signal address_reg : std_logic_vector(7 downto 0);
     signal read_reg : std_logic;
     signal rx_shift : std_logic_vector(31 downto 0);
-    -- RX message: read flag, address, write payload.
-    signal rx_wr_data, rx_rd_data : std_logic_vector(40 downto 0);
+    -- RX message: Gray frame tag, read flag, address, write payload.
+    signal rx_wr_data, rx_rd_data : std_logic_vector(56 downto 0);
     signal rx_wr_en, rx_rd_en, rx_empty, rx_valid : std_logic;
     signal tx_full, tx_empty, tx_rd_en, tx_wr_en : std_logic;
     signal tx_rd_data, response_word, tx_shift : std_logic_vector(31 downto 0);
@@ -54,6 +61,22 @@ architecture rtl of spi_slave is
     signal clk_release, spi_release : std_logic_vector(1 downto 0);
     signal spi_fall_clk : std_logic;
 begin
+    process(spi_clk, rst_n)
+        variable next_frame : unsigned(15 downto 0);
+    begin
+        if rst_n = '0' then
+            frame_number <= (others => '0'); frame_gray <= (others => '0');
+        elsif rising_edge(spi_clk) then
+            if spi_cs = '0' and bit_count = 0 then
+                next_frame := frame_number + 1;
+                frame_number <= next_frame;
+                frame_gray <= std_logic_vector(next_frame xor ('0' & next_frame(15 downto 1)));
+            end if;
+        end if;
+    end process;
+    frame_sync_inst : entity work.synchronizer
+        generic map (WIDTH => 16, STAGES => 2)
+        port map (clk => clk, rst_n => rst_n, din => frame_gray, dout => frame_sync2);
     spi_fall_clk <= not spi_clk;
     transaction_rst_n <= rst_n and not spi_cs;
 
@@ -105,11 +128,11 @@ begin
     rx_wr_en <= '1' when spi_cs = '0' and rst_n = '1' and
         ((bit_count = 8 and spi_di = '1') or
          (bit_count = 47 and read_reg = '0')) else '0';
-    rx_wr_data <= '1' & address_reg & x"00000000" when bit_count = 8 else
-                  '0' & address_reg & rx_shift(30 downto 0) & spi_di;
+    rx_wr_data <= frame_gray & '1' & address_reg & x"00000000" when bit_count = 8 else
+                  frame_gray & '0' & address_reg & rx_shift(30 downto 0) & spi_di;
 
     rx_fifo_inst : entity work.fifo_async
-        generic map (G_DATA_WIDTH => 41, G_DEEPTH => 16, G_ADDR_WIDTH => 4,
+        generic map (G_DATA_WIDTH => 57, G_DEEPTH => 16, G_ADDR_WIDTH => 4,
                      G_ALMOST_THRESHOLD => 2, G_ALMOST_EMPTY_THRESHOLD => 2)
         port map (
             clk_wr => spi_clk, rst_wr_n => rst_n,
@@ -119,16 +142,20 @@ begin
             rd_en => rx_rd_en, rd_data => rx_rd_data,
             empty => rx_empty, almost_empty => open
         );
-    rx_rd_en <= not rx_empty;
+    -- One held FIFO output, no speculative second read while it is occupied.
+    stale_read <= '1' when rx_rd_data(40) = '1' and
+        (rx_rd_data(56 downto 41) /= frame_sync2 or tx_clk_rst_n = '0') else '0';
+    rx_rd_en <= not rx_empty and not rx_valid;
     process(clk, rst_n)
     begin
         if rst_n = '0' then
             rx_valid <= '0';
         elsif rising_edge(clk) then
-            rx_valid <= rx_rd_en;
+            if rx_rd_en = '1' then rx_valid <= '1';
+            elsif req_ready_i = '1' or stale_read = '1' then rx_valid <= '0'; end if;
         end if;
     end process;
-    req_valid_o <= rx_valid;
+    req_valid_o <= rx_valid and not stale_read;
     req_read_o <= rx_rd_data(40);
     req_addr_o <= rx_rd_data(39 downto 32);
     req_data_o <= rx_rd_data(31 downto 0);

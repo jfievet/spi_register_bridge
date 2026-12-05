@@ -7,18 +7,19 @@ context vunit_lib.vunit_context;
 context vunit_lib.com_context;
 context vunit_lib.vc_context;
 
-use work.spi_bank_pkg.all;
+use work.top_integration_pkg.all;
+use work.timestamp_pkg.all;
 
-entity spi_bank_bridge_tb is
-    generic (runner_cfg : string);
+entity top_integration_tb is
+    generic (runner_cfg : string; G_SYNC_RESET : boolean := false);
 end entity;
 
-architecture beh of spi_bank_bridge_tb is
+architecture beh of top_integration_tb is
     --------------------------------------------------------------------
     -- Configuration
     --------------------------------------------------------------------
     constant C_CLK_PERIOD      : time := 10 ns;
-    constant C_REGISTER_COUNT : positive := 256;
+    constant C_REGISTER_COUNT  : positive := const_nb_bank_registers;
     constant C_SPI_OVR         : positive := 2;
 
     constant C_SPI_WRITE : std_logic_vector(7 downto 0) := x"00";
@@ -51,20 +52,6 @@ architecture beh of spi_bank_bridge_tb is
     signal m_axis_tdata  : std_logic_vector(7 downto 0);
     signal m_axis_tvalid : std_logic;
     signal m_axis_tready : std_logic;
-
-    --------------------------------------------------------------------
-    -- Register bank interface
-    --------------------------------------------------------------------
-    signal regs_i : register_array_t(0 to C_REGISTER_COUNT-1) := (others => (others => '0'));
-    signal regs_o : register_array_t(0 to C_REGISTER_COUNT-1);
-    signal regs_wr_en_o : std_logic_vector(0 to C_REGISTER_COUNT-1);
-
-    --------------------------------------------------------------------
-    -- Write access monitoring
-    --------------------------------------------------------------------
-    type write_count_array_t is array (0 to C_REGISTER_COUNT-1) of natural;
-
-    signal write_count : write_count_array_t := (others => 0);
 
     --------------------------------------------------------------------
     -- VUnit Verification Components
@@ -139,44 +126,22 @@ begin
     --------------------------------------------------------------------
     -- Device Under Test
     --------------------------------------------------------------------
-    dut : entity work.spi_bank_bridge
-        generic map (G_REGISTER_COUNT => C_REGISTER_COUNT)
+    dut : entity work.top_integration
+        generic map (
+            G_AXI_LITE_MODE => false,
+            use_async_reset    => not G_SYNC_RESET,
+            use_sync_reset     => G_SYNC_RESET,
+            async_reset_active => '0'
+        )
         port map (
-            clk          => clk,
-            rst_n        => rst_n,
-
-            spi_clk      => spi_clk,
-            spi_cs_n     => spi_cs_n,
-            spi_mosi     => spi_mosi,
-            spi_miso     => spi_miso,
-
-            regs_i       => regs_i,
-            regs_o       => regs_o,
-            regs_wr_en_o => regs_wr_en_o
+            clock       => clk,
+            async_reset => rst_n,
+            sync_reset  => not rst_n,
+            spi_clk     => spi_clk,
+            spi_cs_n    => spi_cs_n,
+            spi_mosi    => spi_mosi,
+            spi_miso    => spi_miso
         );
-
-    --------------------------------------------------------------------
-    -- Behavioral register bank model
-    --------------------------------------------------------------------
-    p_register_bank : process(clk)
-    begin
-        if rising_edge(clk) then
-            if rst_n = '0' then
-                regs_i      <= (others => (others => '0'));
-                write_count <= (others => 0);
-
-                -- Preloaded read-only test register
-                regs_i(16) <= x"12345678";
-            else
-                for i in 0 to C_REGISTER_COUNT-1 loop
-                    if regs_wr_en_o(i) = '1' then
-                        regs_i(i) <= regs_o(i);
-                        write_count(i) <= write_count(i) + 1;
-                    end if;
-                end loop;
-            end if;
-        end if;
-    end process;
 
     --------------------------------------------------------------------
     -- Main test process
@@ -267,7 +232,8 @@ begin
         ----------------------------------------------------------------
         -- Local variables
         ----------------------------------------------------------------
-        variable read_data : std_logic_vector(31 downto 0);
+        variable read_data     : std_logic_vector(31 downto 0);
+        variable expected_data : std_logic_vector(31 downto 0);
     begin
         test_runner_setup(runner, runner_cfg);
 
@@ -292,28 +258,23 @@ begin
             ------------------------------------------------------------
             if run("test_001_single_write") then
                 spi_write(5, x"DEADBEEF");
+                spi_read(5, read_data);
+                check_equal(read_data, std_logic_vector'(x"DEADBEEF"),
+                            "Incorrect SPI readback at register 5 after single write");
 
-                check_equal(
-                    regs_i(5),
-                    std_logic_vector'(x"DEADBEEF"),
-                    "Incorrect register content after SPI write"
-                );
-
-                check_equal(
-                    write_count(5),
-                    1,
-                    "Expected exactly one register write"
-                );
-
-                -- Check that no other register was written
-                for i in 0 to C_REGISTER_COUNT-1 loop
-                    if i /= 5 then
-                        check_equal(
-                            write_count(i),
-                            0,
-                            "Unexpected write to register " &
-                            integer'image(i)
-                        );
+                -- Other loopback registers remain zero; timestamp is read-only.
+                for addr in 0 to C_REGISTER_COUNT-1 loop
+                    if addr /= 5 then
+                        spi_read(addr, read_data);
+                        if addr = 0 then
+                            expected_data := C_DATE_REGISTER_HEX;
+                        elsif addr = 1 then
+                            expected_data := C_TIME_REGISTER_HEX;
+                        else
+                            expected_data := (others => '0');
+                        end if;
+                        check_equal(read_data, expected_data,
+                                    "Unexpected value at register " & integer'image(addr));
                     end if;
                 end loop;
 
@@ -321,21 +282,12 @@ begin
             -- Test 2: Single register read
             ------------------------------------------------------------
             elsif run("test_002_single_read") then
-                spi_read(16, read_data);
-
-                check_equal(
-                    read_data,
-                    std_logic_vector'(x"12345678"),
-                    "Incorrect SPI read data"
-                );
-
-                -- A read transaction shall not generate any write
-                for i in 0 to C_REGISTER_COUNT-1 loop
-                    check_equal(
-                        write_count(i),
-                        0,
-                        "Unexpected write during SPI read"
-                    );
+                -- Unlike the bridge-only model, register 16 resets to zero.
+                for iteration in 1 to 2 loop
+                    spi_read(16, read_data);
+                    check_equal(read_data, std_logic_vector'(x"00000000"),
+                                "Incorrect SPI read at register 16, iteration " &
+                                integer'image(iteration));
                 end loop;
 
             ------------------------------------------------------------
@@ -343,26 +295,9 @@ begin
             ------------------------------------------------------------
             elsif run("test_003_write_readback") then
                 spi_write(5, x"DEADBEEF");
-
-                check_equal(
-                    regs_i(5),
-                    std_logic_vector'(x"DEADBEEF"),
-                    "Incorrect register content"
-                );
-
                 spi_read(5, read_data);
-
-                check_equal(
-                    read_data,
-                    std_logic_vector'(x"DEADBEEF"),
-                    "Incorrect SPI readback"
-                );
-
-                check_equal(
-                    write_count(5),
-                    1,
-                    "Unexpected additional register write"
-                );
+                check_equal(read_data, std_logic_vector'(x"DEADBEEF"),
+                            "Incorrect SPI readback at register 5");
 
             ------------------------------------------------------------
             -- Test 4: Write all registers, then read and verify all of them
@@ -377,35 +312,62 @@ begin
                     end if;
                 end loop;
 
-                for addr in 0 to C_REGISTER_COUNT-1 loop
-                    check_equal(
-                        write_count(addr), 1,
-                        "Expected exactly one write to register " & integer'image(addr)
-                    );
-                end loop;
-
                 info("Starting read and verification phase: " &
                      integer'image(C_REGISTER_COUNT) & " registers");
                 for addr in 0 to C_REGISTER_COUNT-1 loop
                     spi_read(addr, read_data);
-                    check_equal(
-                        read_data, register_pattern(addr),
-                        "Incorrect SPI readback at register " & integer'image(addr)
-                    );
+                    if addr = 0 then
+                        expected_data := C_DATE_REGISTER_HEX;
+                    elsif addr = 1 then
+                        expected_data := C_TIME_REGISTER_HEX;
+                    else
+                        expected_data := register_pattern(addr);
+                    end if;
+                    check_equal(read_data, expected_data,
+                                "Incorrect SPI readback at register " & integer'image(addr));
                     if (addr+1) mod 16 = 0 or addr = C_REGISTER_COUNT-1 then
                         info("Read and verification progress: " & integer'image(addr+1) & "/" &
                              integer'image(C_REGISTER_COUNT));
                     end if;
                 end loop;
-
-                -- Reads must not generate any additional register writes.
-                for addr in 0 to C_REGISTER_COUNT-1 loop
-                    check_equal(
-                        write_count(addr), 1,
-                        "Unexpected write count after reading register " & integer'image(addr)
-                    );
-                end loop;
                 info("All-register write/readback test completed");
+
+            ------------------------------------------------------------
+            -- Test 5: Timestamp constants remain unchanged after writes
+            ------------------------------------------------------------
+            elsif run("test_005_timestamp_read_only") then
+                info("Reading timestamp date at register 0 and time at register 1");
+                spi_read(0, read_data);
+                check_equal(read_data, C_DATE_REGISTER_HEX,
+                            "Incorrect timestamp date at register 0");
+                spi_read(1, read_data);
+                check_equal(read_data, C_TIME_REGISTER_HEX,
+                            "Incorrect timestamp time at register 1");
+
+                info("Writing complemented timestamp values to registers 0 and 1");
+                spi_write(0, not C_DATE_REGISTER_HEX);
+                spi_write(1, not C_TIME_REGISTER_HEX);
+
+                info("Verifying timestamp registers remain unchanged");
+                spi_read(0, read_data);
+                check_equal(read_data, C_DATE_REGISTER_HEX,
+                            "Timestamp date at register 0 changed after write");
+                spi_read(1, read_data);
+                check_equal(read_data, C_TIME_REGISTER_HEX,
+                            "Timestamp time at register 1 changed after write");
+                info("Timestamp read-only test completed");
+
+            ------------------------------------------------------------
+            -- Test 6: Timestamp constants remain unchanged after writes
+            ------------------------------------------------------------ 
+            elsif run("test_006_reset_readback") then
+                spi_write(5, x"DEADBEEF");
+                rst_n <= '0'; wait for 10*C_CLK_PERIOD;
+                rst_n <= '1'; wait for 20*C_CLK_PERIOD;
+                spi_read(5, read_data);
+                check_equal(read_data, std_logic_vector'(x"00000000"));
+                spi_read(0, read_data); check_equal(read_data, C_DATE_REGISTER_HEX);
+                spi_read(1, read_data); check_equal(read_data, C_TIME_REGISTER_HEX);
             end if;
         end loop;
 

@@ -4,9 +4,9 @@ create_clock -name CLOCK_50 -period 20.000 [get_ports {CLOCK_50}]
 # PLL generated clock: 125 MHz
 derive_pll_clocks
 
-# External SPI clock: 25 MHz, 50% duty cycle
-create_clock -name SPI_SCLK -period 40.000 \
-    -waveform {0.000 20.000} [get_ports {GPIO0_D23}]
+# External SPI clock: 30 MHz, 50% duty cycle
+create_clock -name SPI_SCLK -period 33.33 \
+    -waveform {0.000 16.665} [get_ports {GPIO0_D23}]
 
 # Clock uncertainties
 derive_clock_uncertainty

@@ -111,7 +111,8 @@ begin
         generic map (
             use_async_reset    => true,
             use_sync_reset     => false,
-            async_reset_active => '0'
+            async_reset_active => '0',
+            G_AXI_LITE_MODE    => true
         )
         port map (
             clock       => clk_main,

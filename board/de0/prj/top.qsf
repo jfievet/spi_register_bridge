@@ -53,6 +53,8 @@ set_global_assignment -name VHDL_FILE ../../../rtl_common/src/fifo_async.vhd
 set_global_assignment -name VHDL_FILE ../../../src/spi_slave.vhd
 set_global_assignment -name VHDL_FILE ../../../src/framing.vhd
 set_global_assignment -name VHDL_FILE ../../../src/spi_bank_bridge.vhd
+set_global_assignment -name VHDL_FILE ../../../rtl_common/src/axi_lite_slave_pkg.vhd
+set_global_assignment -name VHDL_FILE ../../../rtl_common/src/axi_lite_slave.vhd
 set_global_assignment -name VHDL_FILE ../../../src/top_integration.vhd
 set_global_assignment -name VHDL_FILE ../src/clk_rst_gen.vhd
 set_global_assignment -name VHDL_FILE ../src/top.vhd
