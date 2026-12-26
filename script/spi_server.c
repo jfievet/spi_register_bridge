@@ -18,7 +18,9 @@
 #include <errno.h>
 
 /* Raspberry Pi 4 / BCM2711 only. SPI0, CE0, mode 0, MSB first.
- * One raw 6-byte UDP request -> one SPI transaction -> one raw 6-byte reply.
+ * Accepts one raw 6-byte frame or 254 concatenated frames (registers 2-255).
+ * Each frame is a separate SPI transaction; one complete UDP reply per request.
+ * The 1524-byte UDP payload can require IP fragmentation on Ethernet MTU 1500.
  * Intended for one active client. No retries or application protocol headers.
  */
 #define GPIO_BASE 0xFE200000UL
@@ -31,6 +33,8 @@
 #define RXD (1u << 17)
 #define TXD (1u << 18)
 #define CLEAR (3u << 4)
+#define FRAME_BYTES 6
+#define GROUP_BYTES (254 * FRAME_BYTES)
 
 static volatile uint32_t *gpio, *spi;
 static uint32_t saved_fsel, saved_fsel1, saved_clk, saved_cs;
@@ -212,8 +216,8 @@ int main(int argc, char **argv) {
         }
         if (!ready || stop)
             continue;
-        /* Seven bytes distinguish valid frames from all oversized datagrams. */
-        uint8_t tx[7], rx[6];
+        /* One extra byte detects oversized datagrams, even when truncated. */
+        uint8_t tx[GROUP_BYTES + 1], rx[GROUP_BYTES];
         struct sockaddr_in peer;
         socklen_t peer_len = sizeof peer;
         ssize_t count = recvfrom(sock, tx, sizeof tx, 0,
@@ -225,12 +229,18 @@ int main(int argc, char **argv) {
             result = 1;
             break;
         }
-        if (count != 6 || stop)
+        if ((count != FRAME_BYTES && count != GROUP_BYTES) || stop)
             continue;
-        if (transfer(tx, rx))
+        ssize_t offset;
+        for (offset = 0; offset < count; offset += FRAME_BYTES) {
+            if (stop || transfer(tx + offset, rx + offset))
+                break;
+        }
+        /* A failed batch may have applied some writes; never reply partially. */
+        if (offset != count)
             continue;
-        if (!stop && sendto(sock, rx, sizeof rx, 0,
-                            (struct sockaddr *)&peer, peer_len) != (ssize_t)sizeof rx)
+        if (!stop && sendto(sock, rx, (size_t)count, 0,
+                            (struct sockaddr *)&peer, peer_len) != count)
             perror("sendto");
     }
     cleanup();

@@ -32,11 +32,16 @@ typedef int socket_t;
 #include <signal.h>
 #include <time.h>
 #include <errno.h>
+#include <string.h>
 
-/* Raw 6-byte UDP frames only. One transaction at a time; no automatic retry.
+/* Raw 6-byte frames, alone or in batches of 254. One UDP request at a time.
+ * No automatic retry. Grouped payloads are 1524 bytes and may be IP fragmented.
  * Intended for one active client. UDP cannot guarantee ordering or delivery.
  * Reported throughput includes network time as well as SPI time.
  */
+#define FRAME_BYTES 6
+#define GROUP_REGISTERS 254
+#define GROUP_BYTES (GROUP_REGISTERS * FRAME_BYTES)
 static socket_t sock = BAD_SOCKET;
 static struct sockaddr_in server;
 static volatile sig_atomic_t stop;
@@ -118,14 +123,13 @@ static int connect_udp(void) {
     return 0;
 }
 
-static int transfer(unsigned addr, unsigned cmd, uint32_t data, uint32_t *out, bool debug) {
-    uint8_t tx[6] = {addr, cmd, data >> 24, data >> 16, data >> 8, data};
-    uint8_t rx[7];
+static int exchange(const uint8_t *tx, uint8_t *rx, int length) {
+    uint8_t reply[GROUP_BYTES + 1];
     if (stop)
         return -1;
     if (sock == BAD_SOCKET && connect_udp())
         return -1;
-    if (send(sock, (const char *)tx, sizeof tx, 0) != (int)sizeof tx) {
+    if (send(sock, (const char *)tx, length, 0) != length) {
         network_error("send");
         goto failed;
     }
@@ -135,7 +139,7 @@ static int transfer(unsigned addr, unsigned cmd, uint32_t data, uint32_t *out, b
             goto failed;
         uint64_t now = ns();
         if (now >= deadline) {
-            fprintf(stderr, "UDP timeout at register %u\n", addr);
+            fprintf(stderr, "UDP timeout at register %u (%d-byte request)\n", tx[0], length);
             goto failed;
         }
         uint64_t remaining = deadline - now;
@@ -159,19 +163,45 @@ static int transfer(unsigned addr, unsigned cmd, uint32_t data, uint32_t *out, b
         }
         if (!ready)
             continue;
-        int count = (int)recv(sock, (char *)rx, sizeof rx, 0);
+        int count = (int)recv(sock, (char *)reply, sizeof reply, 0);
         if (count < 0) {
             network_error("recv");
             goto failed;
         }
-        if (count != 6) {
-            fprintf(stderr, "Invalid UDP response size: %d (expected 6)\n", count);
+        if (count != length) {
+            fprintf(stderr, "Invalid UDP response size: %d (expected %d)\n", count, length);
             goto failed;
         }
         break;
     }
-    *out = ((uint32_t)rx[2] << 24) | ((uint32_t)rx[3] << 16) |
+    memcpy(rx, reply, (size_t)length);
+    return 0;
+failed:
+    /* A fresh socket on the next operation discards queued/late responses. */
+    disconnect_udp();
+    return -1;
+}
+
+static void pack(uint8_t tx[FRAME_BYTES], unsigned addr, unsigned cmd, uint32_t data) {
+    tx[0] = (uint8_t)addr;
+    tx[1] = (uint8_t)cmd;
+    tx[2] = (uint8_t)(data >> 24);
+    tx[3] = (uint8_t)(data >> 16);
+    tx[4] = (uint8_t)(data >> 8);
+    tx[5] = (uint8_t)data;
+}
+
+static uint32_t unpack(const uint8_t rx[FRAME_BYTES]) {
+    return ((uint32_t)rx[2] << 24) | ((uint32_t)rx[3] << 16) |
            ((uint32_t)rx[4] << 8) | rx[5];
+}
+
+static int transfer(unsigned addr, unsigned cmd, uint32_t data, uint32_t *out, bool debug) {
+    uint8_t tx[FRAME_BYTES], rx[FRAME_BYTES];
+    pack(tx, addr, cmd, data);
+    if (exchange(tx, rx, FRAME_BYTES))
+        return -1;
+    *out = unpack(rx);
     if (debug) {
         printf("TX:");
         for (unsigned i = 0; i < 6; i++)
@@ -182,10 +212,6 @@ static int transfer(unsigned addr, unsigned cmd, uint32_t data, uint32_t *out, b
         puts("");
     }
     return 0;
-failed:
-    /* A fresh socket on the next operation discards queued/late responses. */
-    disconnect_udp();
-    return -1;
 }
 
 static uint32_t pattern(unsigned a) {
@@ -202,14 +228,16 @@ static uint32_t random32(void) {
 }
 
 struct stats {
-    uint64_t w, r, errors, bits, cycles;
+    uint64_t w, r, errors, bits, cycles, udp;
 };
 
-static void report(struct stats s, uint64_t start) {
+static void report(struct stats s, uint64_t start, bool grouped) {
     double t = (ns() - start) / 1e9;
     if (t <= 0)
         t = 1e-9;
     uint64_t n = s.w + s.r;
+    printf("\nMode: %s | Completed UDP exchanges: %" PRIu64 "\n",
+           grouped ? "GROUPED (254 accesses/packet)" : "INDIVIDUAL (1 access/packet)", s.udp);
     printf("\nCycles: %" PRIu64 " | Writes: %" PRIu64 " | Reads: %" PRIu64 "\n", s.cycles, s.w,
            s.r);
     printf("Transactions: %" PRIu64 " | MOSI bytes: %" PRIu64 " | MISO bytes: %" PRIu64
@@ -226,11 +254,12 @@ static void report(struct stats s, uint64_t start) {
     fflush(stdout);
 }
 
-static void test(bool stress) {
+static void test(bool stress, bool grouped) {
     struct stats s = {0};
     uint32_t expected[256], v;
     uint64_t start = ns();
     bool failed = false;
+    uint8_t tx[GROUP_BYTES], rx[GROUP_BYTES];
     stop = 0;
     rng = 0x12345678;
     do {
@@ -238,20 +267,49 @@ static void test(bool stress) {
             if (stop)
                 goto end;
             expected[a] = stress ? random32() : pattern(a);
+            if (grouped) {
+                pack(tx + (a - 2) * FRAME_BYTES, a, 0, expected[a]);
+                continue;
+            }
             if (transfer(a, 0, expected[a], &v, false)) {
                 failed = !stop;
                 goto end;
             }
             s.w++;
+            s.udp++;
         }
-        for (unsigned a = 2; a < 256; a++) {
-            if (stop)
-                goto end;
-            if (transfer(a, 0x80, 0, &v, false)) {
+        if (grouped) {
+            if (exchange(tx, rx, GROUP_BYTES)) {
                 failed = !stop;
                 goto end;
             }
-            s.r++;
+            s.w += GROUP_REGISTERS;
+            s.udp++;
+            if (stop)
+                goto end;
+            for (unsigned a = 2; a < 256; a++)
+                pack(tx + (a - 2) * FRAME_BYTES, a, 0x80, 0);
+            if (exchange(tx, rx, GROUP_BYTES)) {
+                failed = !stop;
+                goto end;
+            }
+            s.r += GROUP_REGISTERS;
+            s.udp++;
+        }
+        for (unsigned a = 2; a < 256; a++) {
+            /* Verify the entire batch once its complete response was received. */
+            if (!grouped && stop)
+                goto end;
+            if (grouped) {
+                v = unpack(rx + (a - 2) * FRAME_BYTES);
+            } else {
+                if (transfer(a, 0x80, 0, &v, false)) {
+                    failed = !stop;
+                    goto end;
+                }
+                s.r++;
+                s.udp++;
+            }
             if (v != expected[a]) {
                 s.errors++;
                 s.bits += __builtin_popcount(v ^ expected[a]);
@@ -262,12 +320,14 @@ static void test(bool stress) {
         }
         s.cycles++;
         if (stress && s.cycles % 40 == 0)
-            report(s, start);
+            report(s, start, grouped);
     } while (stress && !stop);
 end:
-    report(s, start);
+    report(s, start, grouped);
     if (failed)
         puts("ABORTED: UDP/SPI transport failure");
+    if (failed && grouped)
+        puts("The unconfirmed batch may have been partly or fully executed; no retry was sent.");
     stop = 0;
 }
 
@@ -330,7 +390,7 @@ int main(int argc, char **argv) {
     char line[64];
     while (!stop) {
         puts(
-            "\n===== FPGA SPI MENU =====\n0 - Exit\n1 - Read date and time registers\n2 - Register bank write/read test (2-255)\n3 - Long duration stress test (2-255)");
+            "\n===== FPGA SPI MENU =====\n0 - Exit\n1 - Read date and time registers\n2 - Register bank write/read test (2-255)\n3 - Long duration stress test (2-255)\n4 - Grouped register bank write/read test (2-255)\n5 - Grouped long duration stress test (2-255)");
         printf("Choice: ");
         fflush(stdout);
         if (!fgets(line, sizeof line, stdin))
@@ -349,11 +409,18 @@ int main(int argc, char **argv) {
             }
             break;
         case '2':
-            test(false);
+            test(false, false);
             break;
         case '3':
             puts("Ctrl+C to stop test");
-            test(true);
+            test(true, false);
+            break;
+        case '4':
+            test(false, true);
+            break;
+        case '5':
+            puts("Ctrl+C to stop test");
+            test(true, true);
             break;
         default:
             puts("Invalid choice");
